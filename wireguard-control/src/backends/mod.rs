@@ -8,3 +8,6 @@ pub mod userspace;
 
 #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
 pub mod embedded;
+
+#[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+pub mod embedded_dns;

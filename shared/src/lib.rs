@@ -159,7 +159,24 @@ pub fn update_hosts_file(
 ) -> Result<(), WrappedIoError> {
     #[cfg(target_os = "android")]
     {
-        let _ = (interface, opts, peers);
+        let _ = opts;
+        let mut records = std::collections::HashMap::new();
+        for peer in peers {
+            let peer = peer.as_ref();
+            if peer.contents.is_disabled {
+                continue;
+            }
+            let short_name = peer.contents.name.to_string().to_ascii_lowercase();
+            let fqdn = format!("{}.{}.wg", short_name, interface).to_ascii_lowercase();
+            records.insert(fqdn, peer.contents.ip);
+            records.entry(short_name).or_insert(peer.contents.ip);
+        }
+        log::info!(
+            "Updated Android embedded DNS table with {} entries for {}",
+            records.len(),
+            interface
+        );
+        wireguard_control::backends::embedded::set_dns_records(records);
         return Ok(());
     }
 

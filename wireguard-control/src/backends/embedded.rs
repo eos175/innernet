@@ -5,7 +5,10 @@
 //! a `TUN` file descriptor and `protect(socket_fd)` callback through
 //! [`PlatformCallbacks`].
 
-use crate::{AllowedIp, Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfig, PeerInfo, PeerStats};
+use crate::{
+    backends::embedded_dns,
+    AllowedIp, Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfig, PeerInfo, PeerStats,
+};
 use boringtun::{
     noise::{errors::WireGuardError, Packet, Tunn, TunnResult},
     x25519::{PublicKey, StaticSecret},
@@ -47,6 +50,18 @@ pub trait PlatformCallbacks: Send + Sync {
 static PLATFORM_CALLBACKS: OnceLock<RwLock<Option<Arc<dyn PlatformCallbacks>>>> = OnceLock::new();
 static TUNNELS: OnceLock<Mutex<HashMap<InterfaceName, Arc<EmbeddedTunnel>>>> = OnceLock::new();
 static LAST_DIAGNOSTICS: OnceLock<Mutex<String>> = OnceLock::new();
+static DNS_RECORDS: OnceLock<RwLock<HashMap<String, IpAddr>>> = OnceLock::new();
+
+fn dns_records_cell() -> &'static RwLock<HashMap<String, IpAddr>> {
+    DNS_RECORDS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Replace the in-process local DNS table (e.g. `peer.<iface>.wg` -> IP) used by Android's
+/// virtual DNS server (`100.100.100.53`).
+pub fn set_dns_records(records: HashMap<String, IpAddr>) {
+    let mut guard = dns_records_cell().write().unwrap_or_else(|e| e.into_inner());
+    *guard = records;
+}
 
 fn last_diagnostics_cell() -> &'static Mutex<String> {
     LAST_DIAGNOSTICS.get_or_init(|| Mutex::new(String::new()))
@@ -635,6 +650,46 @@ impl EmbeddedTunnel {
         Ok(())
     }
 
+    fn handle_dns_query(self: &Arc<Self>, query: embedded_dns::ParsedDnsPacket) {
+        let tun_fd = self.tun_fd.load(Ordering::Relaxed);
+        if tun_fd < 0 {
+            return;
+        }
+        let local_resp = {
+            let records = dns_records_cell().read().unwrap_or_else(|e| e.into_inner());
+            embedded_dns::try_answer_local(&query.dns_payload, &records)
+        };
+        if let Some(dns_resp) = local_resp {
+            let pkt = embedded_dns::build_ipv4_udp_response(
+                query.client_ip,
+                query.client_port,
+                &dns_resp,
+            );
+            self.write_tun(tun_fd, &pkt);
+            return;
+        }
+
+        // Forward non-local queries upstream on a short-lived worker thread so TUN reading never stalls.
+        let tunnel = Arc::clone(self);
+        thread::spawn(move || {
+            if let Some(dns_resp) = embedded_dns::forward_upstream(&query.dns_payload, |fd| {
+                if let Some(cb) = get_platform_callbacks() {
+                    let _ = cb.protect_socket(fd);
+                }
+            }) {
+                let active_fd = tunnel.tun_fd.load(Ordering::Relaxed);
+                if active_fd >= 0 && tunnel.running.load(Ordering::Relaxed) {
+                    let pkt = embedded_dns::build_ipv4_udp_response(
+                        query.client_ip,
+                        query.client_port,
+                        &dns_resp,
+                    );
+                    tunnel.write_tun(active_fd, &pkt);
+                }
+            }
+        });
+    }
+
     fn spawn_tun_loop(self: &Arc<Self>, fd: RawFd) {
         let tunnel = Arc::clone(self);
         self.active_workers.fetch_add(1, Ordering::Relaxed);
@@ -658,8 +713,13 @@ impl EmbeddedTunnel {
                         }
                         break;
                     }
+                    let pkt = &buf[..n as usize];
+                    if let Some(dns_query) = embedded_dns::parse_virtual_dns_query(pkt) {
+                        tunnel.handle_dns_query(dns_query);
+                        continue;
+                    }
                     tunnel.tun_in_pkts.fetch_add(1, Ordering::Relaxed);
-                    let _ = tunnel.send_ip_packet(&buf[..n as usize]);
+                    let _ = tunnel.send_ip_packet(pkt);
                 }
                 tunnel.active_workers.fetch_sub(1, Ordering::Relaxed);
             })
@@ -1207,6 +1267,17 @@ pub fn rebind_all_sockets() {
         if let Err(e) = t.rebind_udp() {
             log::warn!("Failed to rebind UDP socket for {}: {}", t.name, e);
         }
+    }
+}
+
+/// Shut down all active embedded tunnels (e.g. when user taps Disconnect in Android notification).
+pub fn shutdown_all() {
+    let tunnels: Vec<Arc<EmbeddedTunnel>> = {
+        let mut map = tunnels_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, t)| t).collect()
+    };
+    for t in tunnels {
+        t.shutdown();
     }
 }
 

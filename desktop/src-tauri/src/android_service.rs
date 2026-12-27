@@ -50,7 +50,8 @@ impl AndroidInnernetService {
             backend: Backend::Embedded,
             hosts_opts: HostsOpts {
                 hosts_path: PathBuf::from("/etc/hosts"),
-                no_write_hosts: true,
+                // On Android, update_hosts_file populates our in-memory local DNS table (*.<iface>.wg).
+                no_write_hosts: false,
                 host_suffix: None,
             },
             nat_opts: NatOpts {

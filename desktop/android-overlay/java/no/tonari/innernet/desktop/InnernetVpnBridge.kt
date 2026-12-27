@@ -38,6 +38,9 @@ object InnernetVpnBridge {
     @JvmStatic
     external fun nativeOnNetworkChanged()
 
+    @JvmStatic
+    external fun nativeStopAll()
+
     fun attachActivity(activity: ComponentActivity) {
         activityRef = WeakReference(activity)
 
@@ -116,6 +119,16 @@ object InnernetVpnBridge {
                 nativeOnNetworkChanged()
             } catch (e: Throwable) {
                 Log.w(TAG, "nativeOnNetworkChanged error: ${e.message}")
+            }
+        }
+    }
+
+    fun requestStopAll() {
+        if (nativeInitialized.get()) {
+            try {
+                nativeStopAll()
+            } catch (e: Throwable) {
+                Log.w(TAG, "nativeStopAll error: ${e.message}")
             }
         }
     }

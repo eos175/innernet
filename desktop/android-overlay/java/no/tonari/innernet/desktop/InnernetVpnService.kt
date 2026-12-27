@@ -23,8 +23,10 @@ class InnernetVpnService : VpnService() {
 
     companion object {
         private const val TAG = "InnernetVpnService"
-        private const val CHANNEL_ID = "innernet_vpn_channel"
+        private const val CHANNEL_ID = "innernet_vpn_status_v2"
         private const val NOTIFICATION_ID = 1001
+        private const val VIRTUAL_DNS_IP = "100.100.100.53"
+        const val ACTION_DISCONNECT = "no.tonari.innernet.desktop.ACTION_DISCONNECT"
 
         @Volatile
         var activeInstance: InnernetVpnService? = null
@@ -49,9 +51,16 @@ class InnernetVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISCONNECT) {
+            Log.i(TAG, "Disconnect action tapped in notification")
+            InnernetVpnBridge.requestStopAll()
+            stopVpn()
+            return START_NOT_STICKY
+        }
+
         activeInstance = this
         try {
-            val notif = buildNotification("Connected")
+            val notif = buildNotification("Connecting...")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -113,14 +122,34 @@ class InnernetVpnService : VpnService() {
             builder.addRoute(networkIp, parsed.second)
         }
 
+        // Route & configure our in-process virtual DNS server for *.<iface>.wg resolution
+        // with transparent upstream forwarding for all public domains.
+        builder.addRoute(VIRTUAL_DNS_IP, 32)
+        builder.addDnsServer(VIRTUAL_DNS_IP)
+        builder.addSearchDomain("$iface.wg")
+
         val pfd = builder.establish() ?: run {
             Log.e(TAG, "VpnService.Builder.establish() returned null")
             return -1
         }
 
-        updateNotification("Connected to $iface ($addrIp)")
+        val statusText = "Connected to $iface ($addrIp)"
+        try {
+            val notif = buildNotification(statusText)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        } catch (_: Throwable) {
+            updateNotification(statusText)
+        }
         val fd = pfd.detachFd()
-        Log.i(TAG, "Established TUN fd=$fd for $iface ($addressCidr, mtu=$mtu)")
+        Log.i(TAG, "Established TUN fd=$fd for $iface ($addressCidr, mtu=$mtu, dns=$VIRTUAL_DNS_IP)")
         return fd
     }
 
@@ -139,9 +168,12 @@ class InnernetVpnService : VpnService() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "innernet VPN",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Persistent notification while innernet WireGuard tunnel is active"
+                description = "Persistent status notification while innernet WireGuard tunnel is active"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm?.createNotificationChannel(channel)
@@ -157,6 +189,16 @@ class InnernetVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val disconnectIntent = Intent(this, InnernetVpnService::class.java).apply {
+            action = ACTION_DISCONNECT
+        }
+        val disconnectPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            disconnectIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -164,12 +206,24 @@ class InnernetVpnService : VpnService() {
             Notification.Builder(this)
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+
         return builder
             .setContentTitle("innernet Mesh VPN")
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
+            .addAction(
+                Notification.Action.Builder(
+                    null,
+                    "Disconnect",
+                    disconnectPendingIntent
+                ).build()
+            )
             .build()
     }
 

@@ -1,7 +1,12 @@
 package no.tonari.innernet.desktop
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import java.io.File
 
 class MainActivity : TauriActivity() {
@@ -9,6 +14,27 @@ class MainActivity : TauriActivity() {
         installCrashLogger()
         super.onCreate(savedInstanceState)
         InnernetVpnBridge.attachActivity(this)
+        requestNotificationPermissionIfNeeded()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                try {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        1002
+                    )
+                } catch (e: Throwable) {
+                    Log.w("MainActivity", "Failed to request POST_NOTIFICATIONS: ${e.message}")
+                }
+            }
+        }
     }
 
     private fun installCrashLogger() {

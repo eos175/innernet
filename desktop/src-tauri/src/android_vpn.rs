@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use wireguard_control::backends::embedded::{
-    rebind_all_sockets, set_platform_callbacks, PlatformCallbacks,
+    rebind_all_sockets, set_platform_callbacks, shutdown_all, PlatformCallbacks,
 };
 
 struct AndroidVpnCallbacks {
@@ -218,4 +218,14 @@ pub extern "system" fn Java_no_tonari_innernet_desktop_InnernetVpnBridge_nativeO
 ) {
     log::info!("Android network change detected; rebinding WireGuard UDP sockets");
     rebind_all_sockets();
+}
+
+/// Called from Kotlin when the user taps "Disconnect" on the persistent VPN notification.
+#[no_mangle]
+pub extern "system" fn Java_no_tonari_innernet_desktop_InnernetVpnBridge_nativeStopAll(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    log::info!("Disconnect requested from Android notification; shutting down tunnels");
+    shutdown_all();
 }
