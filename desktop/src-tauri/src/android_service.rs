@@ -360,16 +360,6 @@ impl AndroidInnernetService {
                 anyhow!("Failed to redeem invitation: {} [{}]", e, diag)
             })?;
 
-            let _ = fetch(
-                &svc.config_dir,
-                &svc.data_dir,
-                &network_opts,
-                &svc.hosts_opts,
-                &svc.nat_opts,
-                &iface,
-                true,
-            );
-
             Ok(iface.to_string())
         })
         .await
@@ -377,6 +367,17 @@ impl AndroidInnernetService {
 
         let mut active = self.active_interfaces.write().await;
         active.insert(iface_str.clone());
+
+        // Fetch peer list and run NAT traversal in the background so the import dialog
+        // closes immediately once the main coordination server accepts the invitation.
+        let bg_svc = self.clone();
+        let bg_iface = iface_str.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = bg_svc.fetch_sync(&bg_iface).await {
+                log::warn!("Initial background fetch for {} failed: {}", bg_iface, e);
+            }
+        });
+
         Ok(iface_str)
     }
 
