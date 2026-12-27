@@ -89,4 +89,18 @@ tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 print(f"Updated {manifest_path} with InnernetVpnService and VPN permissions.")
 PY
 
+# Keep JNI bridge and VpnService classes intact under R8/ProGuard release builds.
+PROGUARD="${ANDROID_GEN}/app/proguard-rules.pro"
+touch "${PROGUARD}"
+if ! grep -q "InnernetVpnBridge" "${PROGUARD}"; then
+  cat >> "${PROGUARD}" <<'PG'
+
+# innernet JNI & VpnService keep rules
+-keep class no.tonari.innernet.desktop.InnernetVpnBridge { *; }
+-keep class no.tonari.innernet.desktop.InnernetVpnService { *; }
+-keep class no.tonari.innernet.desktop.MainActivity { *; }
+PG
+  echo "Updated ${PROGUARD} with JNI keep rules."
+fi
+
 echo "Android overlay applied successfully."

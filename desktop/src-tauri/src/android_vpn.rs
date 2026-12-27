@@ -20,7 +20,64 @@ struct AndroidVpnCallbacks {
     bridge_class: GlobalRef,
 }
 
-static CALLBACKS_INITIALIZED: OnceLock<()> = OnceLock::new();
+static BRIDGE_HANDLE: OnceLock<Arc<AndroidVpnCallbacks>> = OnceLock::new();
+
+/// Extract and clear any pending JVM exception message so ART never aborts on subsequent JNI calls.
+fn take_jni_exception(env: &mut JNIEnv) -> Option<String> {
+    if !env.exception_check().unwrap_or(false) {
+        return None;
+    }
+    let exc = env.exception_occurred().ok();
+    let _ = env.exception_clear();
+    if let Some(throwable) = exc {
+        if let Ok(msg_val) = env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[]) {
+            if let Ok(obj) = msg_val.l() {
+                if !obj.is_null() {
+                    let jstr = jni::objects::JString::from(obj);
+                    let parsed: Option<String> = env.get_string(&jstr).ok().map(Into::into);
+                    if let Some(s) = parsed {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    Some("Unknown Java exception".to_string())
+}
+
+/// Open Android's native document picker via `InnernetVpnBridge.pickFileContent()`
+/// and return the selected file's UTF-8 text (or `Ok(None)` if cancelled).
+pub fn pick_file_content() -> io::Result<Option<String>> {
+    let handle = BRIDGE_HANDLE.get().ok_or_else(|| {
+        io::Error::other("Android JNI bridge not initialized yet")
+    })?;
+
+    let mut env = handle
+        .vm
+        .attach_current_thread()
+        .map_err(|e| io::Error::other(format!("JNI attach_current_thread failed: {e}")))?;
+
+    let cls: &JClass = handle.bridge_class.as_obj().into();
+    let call_res = env.call_static_method(cls, "pickFileContent", "()Ljava/lang/String;", &[]);
+    if let Some(jexc) = take_jni_exception(&mut env) {
+        return Err(io::Error::other(format!("Java exception in pickFileContent: {jexc}")));
+    }
+    let res = call_res
+        .map_err(|e| io::Error::other(format!("JNI pickFileContent failed: {e}")))?
+        .l()
+        .map_err(|e| io::Error::other(format!("JNI pickFileContent object failed: {e}")))?;
+
+    if res.is_null() {
+        return Ok(None);
+    }
+
+    let jstr = jni::objects::JString::from(res);
+    let content: String = env
+        .get_string(&jstr)
+        .map_err(|e| io::Error::other(format!("JNI get_string failed: {e}")))?
+        .into();
+    Ok(Some(content))
+}
 
 impl PlatformCallbacks for AndroidVpnCallbacks {
     fn open_tun(
@@ -47,18 +104,21 @@ impl PlatformCallbacks for AndroidVpnCallbacks {
             .map_err(|e| io::Error::other(format!("JNI new_string(routes) failed: {e}")))?;
 
         let cls: &JClass = self.bridge_class.as_obj().into();
-        let fd = env
-            .call_static_method(
-                cls,
-                "openTun",
-                "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)I",
-                &[
-                    JValue::Object(&j_iface),
-                    JValue::Object(&j_addr),
-                    JValue::Int(mtu as jint),
-                    JValue::Object(&j_routes),
-                ],
-            )
+        let call_res = env.call_static_method(
+            cls,
+            "openTun",
+            "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)I",
+            &[
+                JValue::Object(&j_iface),
+                JValue::Object(&j_addr),
+                JValue::Int(mtu as jint),
+                JValue::Object(&j_routes),
+            ],
+        );
+        if let Some(jexc) = take_jni_exception(&mut env) {
+            return Err(io::Error::other(format!("Java exception in openTun: {jexc}")));
+        }
+        let fd = call_res
             .map_err(|e| io::Error::other(format!("JNI InnernetVpnBridge.openTun failed: {e}")))?
             .i()
             .map_err(|e| io::Error::other(format!("JNI openTun return conversion failed: {e}")))?;
@@ -79,22 +139,25 @@ impl PlatformCallbacks for AndroidVpnCallbacks {
             .map_err(|e| io::Error::other(format!("JNI attach_current_thread failed: {e}")))?;
 
         let cls: &JClass = self.bridge_class.as_obj().into();
-        let ok = env
-            .call_static_method(
-                cls,
-                "protectSocket",
-                "(I)Z",
-                &[JValue::Int(fd as jint)],
-            )
+        let call_res = env.call_static_method(
+            cls,
+            "protectSocket",
+            "(I)Z",
+            &[JValue::Int(fd as jint)],
+        );
+        if let Some(jexc) = take_jni_exception(&mut env) {
+            log::warn!("Java exception in protectSocket({}): {}", fd, jexc);
+            return Ok(());
+        }
+        let ok = call_res
             .map_err(|e| io::Error::other(format!("JNI protectSocket failed: {e}")))?
             .z()
             .map_err(|e| io::Error::other(format!("JNI protectSocket bool failed: {e}")))?;
 
         if !ok {
-            log::warn!(
-                "VpnService.protect({}) returned false (VPN may not be established yet)",
-                fd
-            );
+            return Err(io::Error::other(format!(
+                "VpnService.protect({fd}) returned false"
+            )));
         }
         Ok(())
     }
@@ -109,6 +172,7 @@ impl PlatformCallbacks for AndroidVpnCallbacks {
                     "(Ljava/lang/String;)V",
                     &[JValue::Object(&j_iface)],
                 );
+                let _ = take_jni_exception(&mut env);
             }
         }
     }
@@ -120,27 +184,30 @@ pub extern "system" fn Java_no_tonari_innernet_desktop_InnernetVpnBridge_nativeI
     env: JNIEnv,
     class: JClass,
 ) {
-    CALLBACKS_INITIALIZED.get_or_init(|| {
-        let vm = match env.get_java_vm() {
-            Ok(vm) => vm,
-            Err(e) => {
-                log::error!("Failed to get JavaVM in nativeInit: {}", e);
-                return;
-            }
-        };
-        let global_cls = match env.new_global_ref(JObject::from(class)) {
-            Ok(g) => g,
-            Err(e) => {
-                log::error!("Failed to create global ref for InnernetVpnBridge: {}", e);
-                return;
-            }
-        };
-        set_platform_callbacks(Arc::new(AndroidVpnCallbacks {
-            vm,
-            bridge_class: global_cls,
-        }));
-        log::info!("Android InnernetVpnBridge JNI callbacks registered");
+    if BRIDGE_HANDLE.get().is_some() {
+        return;
+    }
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(e) => {
+            log::error!("Failed to get JavaVM in nativeInit: {}", e);
+            return;
+        }
+    };
+    let global_cls = match env.new_global_ref(JObject::from(class)) {
+        Ok(g) => g,
+        Err(e) => {
+            log::error!("Failed to create global ref for InnernetVpnBridge: {}", e);
+            return;
+        }
+    };
+    let callbacks = Arc::new(AndroidVpnCallbacks {
+        vm,
+        bridge_class: global_cls,
     });
+    let _ = BRIDGE_HANDLE.set(Arc::clone(&callbacks));
+    set_platform_callbacks(callbacks);
+    log::info!("Android InnernetVpnBridge JNI callbacks registered");
 }
 
 /// Called from Kotlin `InnernetVpnService` when Android switches networks (WiFi <-> Cellular).

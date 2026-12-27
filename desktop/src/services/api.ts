@@ -176,11 +176,19 @@ export async function toggleAutostart(enable: boolean): Promise<boolean> {
  */
 export async function pickInviteFile(): Promise<string | null> {
   if (isTauri) {
+    if (await isMobilePlatform()) {
+      try {
+        return await invokeCommand<string | null>("pick_mobile_file");
+      } catch (e) {
+        console.error("Failed to open Android file picker:", e);
+        return null;
+      }
+    }
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const selected = await open({
         multiple: false,
-        filters: [{ name: "Innernet Invitation", extensions: ["toml"] }],
+        filters: [{ name: "Innernet Config", extensions: ["toml", "conf"] }],
       });
       if (selected && typeof selected === "string") {
         return await invokeCommand<string>("read_invite_file", { path: selected });

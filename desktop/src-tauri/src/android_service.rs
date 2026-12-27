@@ -166,7 +166,7 @@ impl AndroidInnernetService {
         let svc = self.clone();
         let iface_owned = interface_str.to_string();
 
-        tokio::task::spawn_blocking(move || {
+        tauri::async_runtime::spawn_blocking(move || {
             let iface: InterfaceName = iface_owned
                 .parse()
                 .map_err(|e| anyhow!("Invalid interface name '{}': {}", iface_owned, e))?;
@@ -205,7 +205,7 @@ impl AndroidInnernetService {
         let svc = self.clone();
         let iface_owned = interface_str.to_string();
 
-        tokio::task::spawn_blocking(move || svc.fetch_sync_blocking(&iface_owned))
+        tauri::async_runtime::spawn_blocking(move || svc.fetch_sync_blocking(&iface_owned))
             .await
             .map_err(|e| anyhow!("Task join error: {}", e))?
     }
@@ -344,7 +344,7 @@ impl AndroidInnernetService {
         let svc = self.clone();
         let toml_owned = invite_toml.to_string();
 
-        let iface_str = tokio::task::spawn_blocking(move || -> Result<String> {
+        let iface_str = tauri::async_runtime::spawn_blocking(move || -> Result<String> {
             let config: InterfaceConfig = toml::from_str(&toml_owned)
                 .map_err(|e| anyhow!("Failed to parse invitation TOML: {}", e))?;
 
@@ -355,8 +355,10 @@ impl AndroidInnernetService {
                 .map_err(|e| anyhow!("Invalid network name in invitation: {}", e))?;
 
             let network_opts = svc.build_network_opts();
-            redeem_invite(&svc.config_dir, &network_opts, &iface, config)
-                .map_err(|e| anyhow!("Failed to redeem invitation: {}", e))?;
+            redeem_invite(&svc.config_dir, &network_opts, &iface, config).map_err(|e| {
+                let diag = wireguard_control::backends::embedded::last_diagnostics();
+                anyhow!("Failed to redeem invitation: {} [{}]", e, diag)
+            })?;
 
             let _ = fetch(
                 &svc.config_dir,
@@ -378,8 +380,34 @@ impl AndroidInnernetService {
         Ok(iface_str)
     }
 
+    /// Save an already-redeemed innernet `.conf` file directly without calling `/user/redeem`.
+    pub async fn import_config(&self, config_toml: &str) -> Result<String> {
+        let svc = self.clone();
+        let toml_owned = config_toml.to_string();
+
+        tauri::async_runtime::spawn_blocking(move || -> Result<String> {
+            let config: InterfaceConfig = toml::from_str(&toml_owned)
+                .map_err(|e| anyhow!("Failed to parse config TOML: {}", e))?;
+
+            let iface: InterfaceName = config
+                .interface
+                .network_name
+                .parse()
+                .map_err(|e| anyhow!("Invalid network name in config: {}", e))?;
+
+            std::fs::create_dir_all(&svc.config_dir)?;
+            config
+                .save(&svc.config_dir, &iface)
+                .map_err(|e| anyhow!("Failed to save config: {}", e))?;
+
+            Ok(iface.to_string())
+        })
+        .await
+        .map_err(|e| anyhow!("Task join error: {}", e))?
+    }
+
     pub fn spawn_refresher(self: Arc<Self>, interval: Duration) {
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
@@ -405,7 +433,7 @@ impl AndroidInnernetService {
 
     /// Ping a peer IP using Android's system `/system/bin/ping` binary (works unrooted).
     pub async fn ping(&self, target_ip: IpAddr) -> Result<f64> {
-        tokio::task::spawn_blocking(move || -> Result<f64> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<f64> {
             let bin = match target_ip {
                 IpAddr::V4(_) => "/system/bin/ping",
                 IpAddr::V6(_) => "/system/bin/ping6",

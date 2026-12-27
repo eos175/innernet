@@ -1,4 +1,6 @@
 target/
+dist-android/
+.pnpm-store/
 *.db
 *.conf
 arch/pkg

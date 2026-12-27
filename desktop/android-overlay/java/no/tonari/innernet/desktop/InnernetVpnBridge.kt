@@ -2,8 +2,8 @@ package no.tonari.innernet.desktop
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
-import android.os.Build
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
@@ -18,10 +18,18 @@ object InnernetVpnBridge {
 
     private var activityRef: WeakReference<ComponentActivity>? = null
     private var vpnPermissionLauncher: ActivityResultLauncher<Intent>? = null
+    private var filePickerLauncher: ActivityResultLauncher<Array<String>>? = null
 
     @Volatile
     private var permissionLatch: CountDownLatch? = null
     private val permissionGranted = AtomicBoolean(false)
+
+    @Volatile
+    private var filePickerLatch: CountDownLatch? = null
+
+    @Volatile
+    private var pickedFileContent: String? = null
+
     private val nativeInitialized = AtomicBoolean(false)
 
     @JvmStatic
@@ -32,11 +40,19 @@ object InnernetVpnBridge {
 
     fun attachActivity(activity: ComponentActivity) {
         activityRef = WeakReference(activity)
+
         vpnPermissionLauncher = activity.registerForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { result ->
             permissionGranted.set(result.resultCode == Activity.RESULT_OK)
             permissionLatch?.countDown()
+        }
+
+        filePickerLauncher = activity.registerForActivityResult(
+            ActivityResultContracts.OpenDocument()
+        ) { uri: Uri? ->
+            pickedFileContent = readUriText(activity, uri)
+            filePickerLatch?.countDown()
         }
 
         if (nativeInitialized.compareAndSet(false, true)) {
@@ -49,6 +65,49 @@ object InnernetVpnBridge {
                 Log.e(TAG, "Failed to initialize native bridge", e)
             }
         }
+    }
+
+    private fun readUriText(activity: ComponentActivity, uri: Uri?): String? {
+        if (uri == null) return null
+        return try {
+            activity.contentResolver.openInputStream(uri)?.use { stream ->
+                stream.bufferedReader(Charsets.UTF_8).readText()
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Failed to read selected file URI: ${e.message}", e)
+            null
+        }
+    }
+
+    @JvmStatic
+    fun pickFileContent(): String? {
+        val activity = activityRef?.get() ?: run {
+            Log.e(TAG, "No attached MainActivity available for file picker")
+            return null
+        }
+        val launcher = filePickerLauncher ?: run {
+            Log.e(TAG, "File picker launcher not registered")
+            return null
+        }
+
+        pickedFileContent = null
+        val latch = CountDownLatch(1)
+        filePickerLatch = latch
+
+        activity.runOnUiThread {
+            try {
+                launcher.launch(arrayOf("*/*"))
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to launch OpenDocument file picker: ${e.message}", e)
+                latch.countDown()
+            }
+        }
+
+        try {
+            latch.await(120, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return pickedFileContent
     }
 
     fun notifyNetworkChanged() {
@@ -69,7 +128,13 @@ object InnernetVpnBridge {
         }
 
         // 1. Ensure user granted VPN permission.
-        val prepareIntent = VpnService.prepare(activity)
+        val prepareIntent = try {
+            VpnService.prepare(activity)
+        } catch (e: Throwable) {
+            Log.e(TAG, "VpnService.prepare() threw: ${e.message}", e)
+            return -1
+        }
+
         if (prepareIntent != null) {
             val launcher = vpnPermissionLauncher ?: run {
                 Log.e(TAG, "VPN permission launcher not registered")
@@ -80,7 +145,13 @@ object InnernetVpnBridge {
             permissionLatch = latch
 
             activity.runOnUiThread {
-                launcher.launch(prepareIntent)
+                try {
+                    launcher.launch(prepareIntent)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Failed to launch VPN permission dialog: ${e.message}", e)
+                    permissionGranted.set(false)
+                    latch.countDown()
+                }
             }
 
             val completed = try {
@@ -94,16 +165,17 @@ object InnernetVpnBridge {
             }
         }
 
-        // 2. Start InnernetVpnService as foreground service if not active yet.
+        // 2. Start InnernetVpnService if not active yet.
         var service = InnernetVpnService.activeInstance
         if (service == null) {
             val ready = CountDownLatch(1)
             InnernetVpnService.readyLatch = ready
             val svcIntent = Intent(activity, InnernetVpnService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                activity.startForegroundService(svcIntent)
-            } else {
+            try {
                 activity.startService(svcIntent)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to start InnernetVpnService: ${e.message}", e)
+                return -1
             }
             try {
                 ready.await(10, TimeUnit.SECONDS)
@@ -134,12 +206,21 @@ object InnernetVpnBridge {
     @JvmStatic
     fun protectSocket(fd: Int): Boolean {
         val service = InnernetVpnService.activeInstance ?: return false
-        return service.protect(fd)
+        return try {
+            service.protect(fd)
+        } catch (e: Throwable) {
+            Log.w(TAG, "VpnService.protect($fd) threw: ${e.message}")
+            false
+        }
     }
 
     @JvmStatic
     fun closeTun(iface: String) {
         Log.i(TAG, "Closing TUN for $iface")
-        InnernetVpnService.activeInstance?.stopVpn()
+        try {
+            InnernetVpnService.activeInstance?.stopVpn()
+        } catch (e: Throwable) {
+            Log.w(TAG, "stopVpn() threw: ${e.message}")
+        }
     }
 }

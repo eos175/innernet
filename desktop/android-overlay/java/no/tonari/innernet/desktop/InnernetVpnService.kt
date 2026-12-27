@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -35,6 +36,9 @@ class InnernetVpnService : VpnService() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    @Volatile
+    private var currentNetwork: Network? = null
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -46,7 +50,20 @@ class InnernetVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         activeInstance = this
-        startForeground(NOTIFICATION_ID, buildNotification("Connected"))
+        try {
+            val notif = buildNotification("Connected")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "startForeground failed (continuing as VpnService): ${e.message}")
+        }
         readyLatch?.countDown()
         return START_STICKY
     }
@@ -78,6 +95,7 @@ class InnernetVpnService : VpnService() {
         val builder = Builder()
             .setSession("innernet ($iface)")
             .setMtu(if (mtu > 0) mtu else 1280)
+            .setBlocking(true)
             .addAddress(addrIp, addrPrefix)
 
         // Note: Do NOT exclude this app via addDisallowedApplication(packageName).
@@ -170,11 +188,20 @@ class InnernetVpnService : VpnService() {
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                InnernetVpnBridge.notifyNetworkChanged()
+                val prev = currentNetwork
+                currentNetwork = network
+                // Ignore the initial onAvailable fired right after registering the callback;
+                // only rebind UDP sockets on an actual network switch (e.g., WiFi <-> Cellular).
+                if (prev != null && prev != network) {
+                    Log.i(TAG, "Underlying network changed ($prev -> $network); rebinding UDP sockets")
+                    InnernetVpnBridge.notifyNetworkChanged()
+                }
             }
 
             override fun onLost(network: Network) {
-                InnernetVpnBridge.notifyNetworkChanged()
+                if (currentNetwork == network) {
+                    Log.i(TAG, "Underlying network lost ($network)")
+                }
             }
         }
         networkCallback = cb

@@ -16,7 +16,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     os::unix::io::{AsRawFd, RawFd},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     thread,
@@ -46,6 +46,19 @@ pub trait PlatformCallbacks: Send + Sync {
 
 static PLATFORM_CALLBACKS: OnceLock<RwLock<Option<Arc<dyn PlatformCallbacks>>>> = OnceLock::new();
 static TUNNELS: OnceLock<Mutex<HashMap<InterfaceName, Arc<EmbeddedTunnel>>>> = OnceLock::new();
+static LAST_DIAGNOSTICS: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn last_diagnostics_cell() -> &'static Mutex<String> {
+    LAST_DIAGNOSTICS.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// Returns the last recorded embedded tunnel packet/handshake diagnostics string.
+pub fn last_diagnostics() -> String {
+    last_diagnostics_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 fn callbacks_cell() -> &'static RwLock<Option<Arc<dyn PlatformCallbacks>>> {
     PLATFORM_CALLBACKS.get_or_init(|| RwLock::new(None))
@@ -79,6 +92,7 @@ struct TunnelState {
     public_key: Key,
     listen_port: u16,
     address: Option<String>,
+    local_ipv4: Option<Ipv4Addr>,
     mtu: u32,
     routes: Vec<String>,
     peers: HashMap<Key, Arc<EmbeddedPeer>>,
@@ -90,10 +104,25 @@ pub struct EmbeddedTunnel {
     name: InterfaceName,
     state: RwLock<TunnelState>,
     udp_socket: RwLock<Arc<UdpSocket>>,
+    udp6_socket: RwLock<Option<Arc<UdpSocket>>>,
     tun_fd: AtomicI32,
     running: Arc<AtomicBool>,
     tun_started: AtomicBool,
     active_workers: AtomicU32,
+    // If Android split-tunnel VpnService injects packets with a WiFi/Cellular source IP
+    // instead of the TUN IP, transparently SNAT outbound and reverse-DNAT inbound replies.
+    nat_orig_src_v4: Mutex<Option<Ipv4Addr>>,
+    // Diagnostic counters
+    tun_in_pkts: AtomicU64,
+    tun_out_pkts: AtomicU64,
+    udp_out_pkts: AtomicU64,
+    udp_in_pkts: AtomicU64,
+    decap_done_pkts: AtomicU64,
+    decap_v4_pkts: AtomicU64,
+    decap_err_pkts: AtomicU64,
+    protect_ok: AtomicBool,
+    first_tun_flow: Mutex<Option<String>>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl EmbeddedTunnel {
@@ -101,6 +130,7 @@ impl EmbeddedTunnel {
         let bind_port = requested_port.unwrap_or(0);
         let socket = Self::bind_protected_udp(bind_port)?;
         let actual_port = socket.local_addr()?.port();
+        let socket6 = Self::bind_protected_udp6(0).ok().map(Arc::new);
         let public_key = private_key.get_public();
 
         let tunnel = Arc::new(Self {
@@ -110,6 +140,7 @@ impl EmbeddedTunnel {
                 public_key,
                 listen_port: actual_port,
                 address: None,
+                local_ipv4: None,
                 mtu: 1280,
                 routes: Vec::new(),
                 peers: HashMap::new(),
@@ -117,13 +148,26 @@ impl EmbeddedTunnel {
                 next_peer_index: 1,
             }),
             udp_socket: RwLock::new(Arc::new(socket)),
+            udp6_socket: RwLock::new(socket6),
             tun_fd: AtomicI32::new(-1),
             running: Arc::new(AtomicBool::new(true)),
             tun_started: AtomicBool::new(false),
             active_workers: AtomicU32::new(0),
+            nat_orig_src_v4: Mutex::new(None),
+            tun_in_pkts: AtomicU64::new(0),
+            tun_out_pkts: AtomicU64::new(0),
+            udp_out_pkts: AtomicU64::new(0),
+            udp_in_pkts: AtomicU64::new(0),
+            decap_done_pkts: AtomicU64::new(0),
+            decap_v4_pkts: AtomicU64::new(0),
+            decap_err_pkts: AtomicU64::new(0),
+            protect_ok: AtomicBool::new(false),
+            first_tun_flow: Mutex::new(None),
+            last_error: Mutex::new(None),
         });
 
         tunnel.spawn_udp_loop();
+        tunnel.spawn_udp6_loop();
         tunnel.spawn_timer_loop();
 
         Ok(tunnel)
@@ -133,7 +177,16 @@ impl EmbeddedTunnel {
         let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         if let Some(cb) = get_platform_callbacks() {
-            cb.protect_socket(socket.as_raw_fd())?;
+            let _ = cb.protect_socket(socket.as_raw_fd());
+        }
+        Ok(socket)
+    }
+
+    fn bind_protected_udp6(port: u16) -> io::Result<UdpSocket> {
+        let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        if let Some(cb) = get_platform_callbacks() {
+            let _ = cb.protect_socket(socket.as_raw_fd());
         }
         Ok(socket)
     }
@@ -145,7 +198,83 @@ impl EmbeddedTunnel {
             .clone()
     }
 
-    /// Re-bind and re-protect the UDP socket (useful on Android network changes WiFi <-> Cellular).
+    fn current_udp6(&self) -> Option<Arc<UdpSocket>> {
+        self.udp6_socket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_error(&self, msg: String) {
+        log::warn!("[{}] {}", self.name, msg);
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = Some(msg);
+        }
+    }
+
+    fn send_udp(&self, data: &[u8], endpoint: SocketAddr) {
+        let res = match endpoint {
+            SocketAddr::V4(_) => self.current_udp().send_to(data, endpoint),
+            SocketAddr::V6(_) => match self.current_udp6() {
+                Some(s6) => s6.send_to(data, endpoint),
+                None => Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "IPv6 UDP socket unavailable",
+                )),
+            },
+        };
+        match res {
+            Ok(_) => {
+                self.udp_out_pkts.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                self.record_error(format!("udp send_to({endpoint}) err: {e}"));
+            }
+        }
+    }
+
+    fn format_diagnostics(&self) -> String {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let endpoints: Vec<String> = st
+            .peers
+            .values()
+            .filter_map(|p| p.config.endpoint.map(|e| e.to_string()))
+            .collect();
+        let any_handshake = st.peers.values().any(|p| {
+            let t = p.tunn.lock().unwrap_or_else(|e| e.into_inner());
+            t.stats().0.is_some()
+        });
+        let flow = self
+            .first_tun_flow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "none".to_string());
+        let err = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "none".to_string());
+        format!(
+            "diag[protect={}, tun_fd={}, ep={}, tun_in={}, udp_out={}, udp_in={}, tun_out={}, hs={}, d_done={}, d_v4={}, d_err={}, first_tun={}, err={}]",
+            self.protect_ok.load(Ordering::Relaxed),
+            self.tun_fd.load(Ordering::Relaxed),
+            endpoints.join(","),
+            self.tun_in_pkts.load(Ordering::Relaxed),
+            self.udp_out_pkts.load(Ordering::Relaxed),
+            self.udp_in_pkts.load(Ordering::Relaxed),
+            self.tun_out_pkts.load(Ordering::Relaxed),
+            any_handshake,
+            self.decap_done_pkts.load(Ordering::Relaxed),
+            self.decap_v4_pkts.load(Ordering::Relaxed),
+            self.decap_err_pkts.load(Ordering::Relaxed),
+            flow,
+            err
+        )
+    }
+
+    /// Re-bind and re-protect the UDP sockets (useful on Android network changes WiFi <-> Cellular).
     pub fn rebind_udp(&self) -> io::Result<()> {
         let port = self.state.read().unwrap_or_else(|e| e.into_inner()).listen_port;
         let new_sock = Self::bind_protected_udp(port).or_else(|_| Self::bind_protected_udp(0))?;
@@ -153,6 +282,10 @@ impl EmbeddedTunnel {
         {
             let mut sock_guard = self.udp_socket.write().unwrap_or_else(|e| e.into_inner());
             *sock_guard = Arc::new(new_sock);
+        }
+        if let Ok(new_sock6) = Self::bind_protected_udp6(0) {
+            let mut sock6_guard = self.udp6_socket.write().unwrap_or_else(|e| e.into_inner());
+            *sock6_guard = Some(Arc::new(new_sock6));
         }
         {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -343,6 +476,11 @@ impl EmbeddedTunnel {
     fn set_address(&self, addr: &str) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.address = Some(addr.to_string());
+        if let Some(ip_str) = addr.split('/').next() {
+            if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+                st.local_ipv4 = Some(v4);
+            }
+        }
         if !st.routes.iter().any(|r| r == addr) {
             st.routes.push(addr.to_string());
         }
@@ -381,8 +519,35 @@ impl EmbeddedTunnel {
                 self.tun_started.store(false, Ordering::SeqCst);
                 return Err(io::Error::other("platform open_tun returned invalid fd"));
             }
+
+            // CRITICAL: EmbeddedTunnel::new() ran before InnernetVpnService existed,
+            // so the UDP socket could not be protected yet. Protect it now that
+            // VpnService is active so WireGuard UDP packets bypass the TUN route.
+            let udp_fd = self.current_udp().as_raw_fd();
+            if let Err(e) = cb.protect_socket(udp_fd) {
+                self.record_error(format!("protect_socket(v4={udp_fd}) failed: {e}"));
+            } else {
+                self.protect_ok.store(true, Ordering::Relaxed);
+                log::info!(
+                    "Protected UDP socket fd={} for interface {} after open_tun",
+                    udp_fd,
+                    self.name
+                );
+            }
+            if let Some(s6) = self.current_udp6() {
+                let _ = cb.protect_socket(s6.as_raw_fd());
+            }
+
             self.tun_fd.store(fd, Ordering::SeqCst);
             self.spawn_tun_loop(fd);
+
+            // Proactively send a WireGuard handshake initiation to configured peers
+            // so the tunnel is ready before innernet-client-core sends HTTP requests.
+            self.initiate_handshakes();
+
+            // Give Android netd a brief moment to finish installing the VPN routing rules
+            // and allow the initial WireGuard handshake to complete.
+            thread::sleep(Duration::from_millis(300));
         } else {
             log::warn!(
                 "No PlatformCallbacks registered for embedded interface {}; running in socket-only mode",
@@ -393,6 +558,23 @@ impl EmbeddedTunnel {
         Ok(())
     }
 
+    fn initiate_handshakes(&self) {
+        let peers: Vec<Arc<EmbeddedPeer>> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            st.peers.values().cloned().collect()
+        };
+        let mut out_buf = vec![0u8; 256];
+        for peer in peers {
+            let Some(endpoint) = peer.config.endpoint else {
+                continue;
+            };
+            let mut tunn = peer.tunn.lock().unwrap_or_else(|e| e.into_inner());
+            if let TunnResult::WriteToNetwork(data) = tunn.format_handshake_initiation(&mut out_buf, false) {
+                self.send_udp(data, endpoint);
+            }
+        }
+    }
+
     /// Directly inject an outbound IP packet into the tunnel (used by TUN loop and tests).
     pub fn send_ip_packet(&self, packet: &[u8]) -> io::Result<()> {
         let dst_ip = match extract_dst_ip(packet) {
@@ -400,27 +582,53 @@ impl EmbeddedTunnel {
             None => return Ok(()),
         };
 
-        let peer = {
+        let (peer, local_ipv4) = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            find_peer_for_ip(&st.peers, dst_ip)
+            (find_peer_for_ip(&st.peers, dst_ip), st.local_ipv4)
         };
 
         let Some(peer) = peer else {
             return Ok(());
         };
+
+        let src_ip = extract_src_ip(packet);
+        if let Ok(mut guard) = self.first_tun_flow.lock() {
+            if guard.is_none() {
+                if let Some(src) = src_ip {
+                    *guard = Some(format!("{src}->{dst_ip}"));
+                }
+            }
+        }
+
         let Some(endpoint) = peer.config.endpoint else {
             return Ok(());
         };
 
-        let mut out_buf = vec![0u8; packet.len() + 148];
+        // If Android's split-tunnel VpnService stamped a non-VPN local source IP
+        // (e.g., WiFi 192.168.x.x) on the packet, transparently SNAT it to our
+        // WireGuard TUN IP so the remote WireGuard peer accepts it via AllowedIPs.
+        let mut rewritten_buf: Option<Vec<u8>> = None;
+        if let (Some(IpAddr::V4(src_v4)), Some(local_v4)) = (src_ip, local_ipv4) {
+            if src_v4 != local_v4 {
+                if let Ok(mut guard) = self.nat_orig_src_v4.lock() {
+                    *guard = Some(src_v4);
+                }
+                let mut buf = packet.to_vec();
+                rewrite_ipv4_addr(&mut buf, 12, src_v4, local_v4);
+                rewritten_buf = Some(buf);
+            }
+        }
+        let effective_pkt: &[u8] = rewritten_buf.as_deref().unwrap_or(packet);
+
+        let mut out_buf = vec![0u8; effective_pkt.len().max(256) + 148];
         let mut tunn = peer.tunn.lock().unwrap_or_else(|e| e.into_inner());
-        match tunn.encapsulate(packet, &mut out_buf) {
+        match tunn.encapsulate(effective_pkt, &mut out_buf) {
             TunnResult::WriteToNetwork(data) => {
-                let _ = self.current_udp().send_to(data, endpoint);
+                self.send_udp(data, endpoint);
             }
             TunnResult::Done => {}
             TunnResult::Err(e) => {
-                log::debug!("boringtun encapsulate error for {}: {:?}", self.name, e);
+                self.record_error(format!("encapsulate err: {e:?}"));
             }
             _ => {}
         }
@@ -446,11 +654,52 @@ impl EmbeddedTunnel {
                             continue;
                         }
                         if tunnel.running.load(Ordering::Relaxed) {
-                            log::warn!("TUN read error on {}: {}", tunnel.name, err);
+                            tunnel.record_error(format!("tun read err: {err}"));
                         }
                         break;
                     }
+                    tunnel.tun_in_pkts.fetch_add(1, Ordering::Relaxed);
                     let _ = tunnel.send_ip_packet(&buf[..n as usize]);
+                }
+                tunnel.active_workers.fetch_sub(1, Ordering::Relaxed);
+            })
+            .ok();
+    }
+
+    fn spawn_udp6_loop(self: &Arc<Self>) {
+        let tunnel = Arc::clone(self);
+        self.active_workers.fetch_add(1, Ordering::Relaxed);
+        thread::Builder::new()
+            .name(format!("wg-udp6-{}", self.name))
+            .spawn(move || {
+                let mut in_buf = vec![0u8; MAX_PACKET_SIZE];
+                let mut out_buf = vec![0u8; MAX_PACKET_SIZE];
+
+                while tunnel.running.load(Ordering::Relaxed) {
+                    let Some(sock) = tunnel.current_udp6() else {
+                        thread::sleep(Duration::from_millis(500));
+                        continue;
+                    };
+                    let (n, src_addr) = match sock.recv_from(&mut in_buf) {
+                        Ok(res) => res,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut
+                                || e.kind() == io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            if tunnel.running.load(Ordering::Relaxed) {
+                                tunnel.record_error(format!("udp6 recv err: {e}"));
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            continue;
+                        }
+                    };
+
+                    tunnel.udp_in_pkts.fetch_add(1, Ordering::Relaxed);
+                    tunnel.handle_incoming_udp(&in_buf[..n], src_addr, &mut out_buf);
                 }
                 tunnel.active_workers.fetch_sub(1, Ordering::Relaxed);
             })
@@ -486,11 +735,38 @@ impl EmbeddedTunnel {
                         }
                     };
 
+                    tunnel.udp_in_pkts.fetch_add(1, Ordering::Relaxed);
                     tunnel.handle_incoming_udp(&in_buf[..n], src_addr, &mut out_buf);
                 }
                 tunnel.active_workers.fetch_sub(1, Ordering::Relaxed);
             })
             .ok();
+    }
+
+    fn write_tun(&self, tun_fd: RawFd, data: &[u8]) {
+        if tun_fd < 0 {
+            return;
+        }
+        for _ in 0..5 {
+            let written = unsafe {
+                libc::write(tun_fd, data.as_ptr() as *const libc::c_void, data.len())
+            };
+            if written > 0 {
+                self.tun_out_pkts.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            self.record_error(format!("tun write err: {err}"));
+            return;
+        }
+        self.record_error("tun write EAGAIN timeout".to_string());
     }
 
     fn handle_incoming_udp(&self, packet: &[u8], src_addr: SocketAddr, out_buf: &mut [u8]) {
@@ -516,56 +792,87 @@ impl EmbeddedTunnel {
             list
         };
 
-        let sock = self.current_udp();
         let tun_fd = self.tun_fd.load(Ordering::Relaxed);
+        let mut last_decap_err: Option<WireGuardError> = None;
 
         for peer in candidate_peers {
             let mut tunn = peer.tunn.lock().unwrap_or_else(|e| e.into_inner());
             let result = tunn.decapsulate(Some(src_addr.ip()), packet, out_buf);
             match result {
                 TunnResult::Done => {
+                    self.decap_done_pkts.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 TunnResult::WriteToNetwork(data) => {
-                    let _ = sock.send_to(data, src_addr);
+                    self.send_udp(data, src_addr);
                     // Drain any queued packets generated after handshake completion.
                     while let TunnResult::WriteToNetwork(more) =
                         tunn.decapsulate(None, &[], out_buf)
                     {
-                        let _ = sock.send_to(more, src_addr);
+                        self.send_udp(more, src_addr);
                     }
                     return;
                 }
                 TunnResult::WriteToTunnelV4(data, src_ip) => {
-                    if is_ip_allowed(&peer.config.allowed_ips, IpAddr::V4(src_ip)) && tun_fd >= 0 {
-                        unsafe {
-                            libc::write(tun_fd, data.as_ptr() as *const libc::c_void, data.len());
+                    self.decap_v4_pkts.fetch_add(1, Ordering::Relaxed);
+                    if is_ip_allowed(&peer.config.allowed_ips, IpAddr::V4(src_ip)) {
+                        // Reverse-DNAT if outbound traffic was SNAT'd from a WiFi/Cellular source IP.
+                        let orig_src = self
+                            .nat_orig_src_v4
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g);
+                        let local_v4 = self
+                            .state
+                            .read()
+                            .ok()
+                            .and_then(|s| s.local_ipv4);
+                        if let (Some(orig), Some(local)) = (orig_src, local_v4) {
+                            if orig != local && extract_dst_ip(data) == Some(IpAddr::V4(local)) {
+                                rewrite_ipv4_addr(data, 16, local, orig);
+                            }
                         }
+                        self.write_tun(tun_fd, data);
+                    } else {
+                        self.record_error(format!(
+                            "denied_src={src_ip} allowed={:?}",
+                            peer.config.allowed_ips
+                        ));
                     }
                     return;
                 }
                 TunnResult::WriteToTunnelV6(data, src_ip) => {
-                    if is_ip_allowed(&peer.config.allowed_ips, IpAddr::V6(src_ip)) && tun_fd >= 0 {
-                        unsafe {
-                            libc::write(tun_fd, data.as_ptr() as *const libc::c_void, data.len());
-                        }
+                    if is_ip_allowed(&peer.config.allowed_ips, IpAddr::V6(src_ip)) {
+                        self.write_tun(tun_fd, data);
+                    } else {
+                        self.record_error(format!(
+                            "denied_src={src_ip} allowed={:?}",
+                            peer.config.allowed_ips
+                        ));
                     }
                     return;
                 }
                 TunnResult::Err(
-                    WireGuardError::WrongKey
+                    e @ (WireGuardError::WrongKey
                     | WireGuardError::InvalidMac
                     | WireGuardError::UnexpectedPacket
-                    | WireGuardError::WrongIndex,
+                    | WireGuardError::WrongIndex),
                 ) => {
+                    last_decap_err = Some(e);
                     // Try next peer candidate.
                     continue;
                 }
                 TunnResult::Err(e) => {
-                    log::debug!("boringtun decapsulate error from {}: {:?}", src_addr, e);
+                    self.decap_err_pkts.fetch_add(1, Ordering::Relaxed);
+                    self.record_error(format!("decap err from {src_addr}: {e:?}"));
                     return;
                 }
             }
+        }
+
+        if let Some(e) = last_decap_err {
+            self.decap_err_pkts.fetch_add(1, Ordering::Relaxed);
+            self.record_error(format!("decap unmatched from {src_addr}: {e:?}"));
         }
     }
 
@@ -585,14 +892,13 @@ impl EmbeddedTunnel {
                         let st = tunnel.state.read().unwrap_or_else(|e| e.into_inner());
                         st.peers.values().cloned().collect()
                     };
-                    let sock = tunnel.current_udp();
                     for peer in peers {
                         let Some(endpoint) = peer.config.endpoint else {
                             continue;
                         };
                         let mut tunn = peer.tunn.lock().unwrap_or_else(|e| e.into_inner());
                         if let TunnResult::WriteToNetwork(data) = tunn.update_timers(&mut out_buf) {
-                            let _ = sock.send_to(data, endpoint);
+                            tunnel.send_udp(data, endpoint);
                         }
                     }
                 }
@@ -637,6 +943,11 @@ impl EmbeddedTunnel {
     }
 
     fn shutdown(&self) {
+        let diag = self.format_diagnostics();
+        log::info!("Shutting down embedded tunnel {}: {}", self.name, diag);
+        if let Ok(mut guard) = last_diagnostics_cell().lock() {
+            *guard = diag;
+        }
         self.running.store(false, Ordering::SeqCst);
         let fd = self.tun_fd.swap(-1, Ordering::SeqCst);
         if fd >= 0 {
@@ -647,6 +958,94 @@ impl EmbeddedTunnel {
         if let Some(cb) = get_platform_callbacks() {
             cb.close_tun(&self.name.as_str_lossy());
         }
+    }
+}
+
+fn update_checksum_16(old_cksum: u16, old_val: u16, new_val: u16) -> u16 {
+    let mut sum: u32 = u32::from(!old_cksum) + u32::from(!old_val) + u32::from(new_val);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn recompute_ipv4_header_checksum(pkt: &mut [u8], ihl: usize) {
+    pkt[10] = 0;
+    pkt[11] = 0;
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < ihl {
+        sum += u32::from(u16::from_be_bytes([pkt[i], pkt[i + 1]]));
+        i += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let cksum = !(sum as u16);
+    pkt[10..12].copy_from_slice(&cksum.to_be_bytes());
+}
+
+/// Rewrite an IPv4 address at `ip_offset` (12 = src, 16 = dst) and update both
+/// the IPv4 header checksum and TCP/UDP pseudo-header checksum (RFC 1624).
+fn rewrite_ipv4_addr(pkt: &mut [u8], ip_offset: usize, old_ip: Ipv4Addr, new_ip: Ipv4Addr) {
+    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+        return;
+    }
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl || ip_offset + 4 > ihl {
+        return;
+    }
+
+    let old_b = old_ip.octets();
+    let new_b = new_ip.octets();
+    pkt[ip_offset..ip_offset + 4].copy_from_slice(&new_b);
+    recompute_ipv4_header_checksum(pkt, ihl);
+
+    let proto = pkt[9];
+    let old_hi = u16::from_be_bytes([old_b[0], old_b[1]]);
+    let old_lo = u16::from_be_bytes([old_b[2], old_b[3]]);
+    let new_hi = u16::from_be_bytes([new_b[0], new_b[1]]);
+    let new_lo = u16::from_be_bytes([new_b[2], new_b[3]]);
+
+    match proto {
+        // TCP
+        6 if pkt.len() >= ihl + 18 => {
+            let cksum_off = ihl + 16;
+            let old_ck = u16::from_be_bytes([pkt[cksum_off], pkt[cksum_off + 1]]);
+            let ck = update_checksum_16(old_ck, old_hi, new_hi);
+            let ck = update_checksum_16(ck, old_lo, new_lo);
+            pkt[cksum_off..cksum_off + 2].copy_from_slice(&ck.to_be_bytes());
+        }
+        // UDP
+        17 if pkt.len() >= ihl + 8 => {
+            let cksum_off = ihl + 6;
+            let old_ck = u16::from_be_bytes([pkt[cksum_off], pkt[cksum_off + 1]]);
+            if old_ck != 0 {
+                let ck = update_checksum_16(old_ck, old_hi, new_hi);
+                let mut ck = update_checksum_16(ck, old_lo, new_lo);
+                if ck == 0 {
+                    ck = 0xFFFF;
+                }
+                pkt[cksum_off..cksum_off + 2].copy_from_slice(&ck.to_be_bytes());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_src_ip(packet: &[u8]) -> Option<IpAddr> {
+    if packet.is_empty() {
+        return None;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            packet[12], packet[13], packet[14], packet[15],
+        ))),
+        6 if packet.len() >= 40 => {
+            let bytes: [u8; 16] = packet[8..24].try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
     }
 }
 
@@ -890,5 +1289,166 @@ mod tests {
         let _ = delete_interface(&iface_b);
 
         assert!(handshake_ok, "Embedded BoringTun peers should complete WireGuard handshake");
+    }
+
+    #[test]
+    fn test_embedded_boringtun_data_roundtrip() {
+        let kp_a = KeyPair::generate();
+        let kp_b = KeyPair::generate();
+        let iface_a: InterfaceName = "emb-rt-a".parse().unwrap();
+        let iface_b: InterfaceName = "emb-rt-b".parse().unwrap();
+
+        DeviceUpdate::new()
+            .set_private_key(kp_a.private.clone())
+            .apply(&iface_a, Backend::Embedded)
+            .unwrap();
+        DeviceUpdate::new()
+            .set_private_key(kp_b.private.clone())
+            .apply(&iface_b, Backend::Embedded)
+            .unwrap();
+
+        let port_a = Device::get(&iface_a, Backend::Embedded).unwrap().listen_port.unwrap();
+        let port_b = Device::get(&iface_b, Backend::Embedded).unwrap().listen_port.unwrap();
+
+        DeviceUpdate::new()
+            .add_peer(
+                PeerConfigBuilder::new(&kp_b.public)
+                    .set_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, port_b)))
+                    .add_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), 32)
+                    .set_persistent_keepalive_interval(25),
+            )
+            .apply(&iface_a, Backend::Embedded)
+            .unwrap();
+
+        DeviceUpdate::new()
+            .add_peer(
+                PeerConfigBuilder::new(&kp_a.public)
+                    .set_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, port_a)))
+                    .add_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 5)), 32)
+                    .set_persistent_keepalive_interval(25),
+            )
+            .apply(&iface_b, Backend::Embedded)
+            .unwrap();
+
+        // Create mock TUN fds using AF_UNIX SOCK_DGRAM socketpairs.
+        let mut fds_a = [-1; 2];
+        let mut fds_b = [-1; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds_a.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds_b.as_mut_ptr()) }, 0);
+
+        let tunnel_a = tunnels_map().lock().unwrap().get(&iface_a).cloned().unwrap();
+        let tunnel_b = tunnels_map().lock().unwrap().get(&iface_b).cloned().unwrap();
+
+        tunnel_a.tun_fd.store(fds_a[0], Ordering::SeqCst);
+        tunnel_b.tun_fd.store(fds_b[0], Ordering::SeqCst);
+        tunnel_a.spawn_tun_loop(fds_a[0]);
+        tunnel_b.spawn_tun_loop(fds_b[0]);
+
+        // Set a read timeout on the host end of B's socketpair.
+        let tv = libc::timeval { tv_sec: 3, tv_usec: 0 };
+        unsafe {
+            libc::setsockopt(
+                fds_b[1],
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+
+        // Write an IPv4 packet (10.42.0.5 -> 10.42.0.1) into A's TUN fd.
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45;
+        pkt[3] = 28;
+        pkt[12..16].copy_from_slice(&[10, 42, 0, 5]);
+        pkt[16..20].copy_from_slice(&[10, 42, 0, 1]);
+        pkt[20..28].copy_from_slice(b"HELLO_WG");
+
+        // Trigger handshake and send packet.
+        tunnel_a.initiate_handshakes();
+        thread::sleep(Duration::from_millis(200));
+        let written = unsafe { libc::write(fds_a[1], pkt.as_ptr() as *const libc::c_void, pkt.len()) };
+        assert_eq!(written as usize, pkt.len());
+
+        let mut recv_buf = [0u8; 64];
+        let n = unsafe { libc::read(fds_b[1], recv_buf.as_mut_ptr() as *mut libc::c_void, recv_buf.len()) };
+
+        let diag_a = tunnel_a.format_diagnostics();
+        let diag_b = tunnel_b.format_diagnostics();
+
+        unsafe {
+            libc::close(fds_a[1]);
+            libc::close(fds_b[1]);
+        }
+        let _ = delete_interface(&iface_a);
+        let _ = delete_interface(&iface_b);
+
+        assert_eq!(n as usize, pkt.len(), "Expected decrypted IPv4 packet on peer B TUN. A={diag_a}, B={diag_b}");
+        assert_eq!(&recv_buf[..pkt.len()], &pkt, "Decrypted payload mismatch");
+    }
+
+    fn compute_tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp_segment: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let s = src.octets();
+        let d = dst.octets();
+        sum += u32::from(u16::from_be_bytes([s[0], s[1]]));
+        sum += u32::from(u16::from_be_bytes([s[2], s[3]]));
+        sum += u32::from(u16::from_be_bytes([d[0], d[1]]));
+        sum += u32::from(u16::from_be_bytes([d[2], d[3]]));
+        sum += 6u32; // TCP proto
+        sum += tcp_segment.len() as u32;
+
+        let mut i = 0;
+        while i + 1 < tcp_segment.len() {
+            if i != 16 {
+                sum += u32::from(u16::from_be_bytes([tcp_segment[i], tcp_segment[i + 1]]));
+            }
+            i += 2;
+        }
+        if i < tcp_segment.len() {
+            sum += u32::from(u16::from_be_bytes([tcp_segment[i], 0]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn test_ipv4_tcp_snat_dnat_checksum() {
+        let wifi_ip = Ipv4Addr::new(192, 168, 0, 195);
+        let vpn_ip = Ipv4Addr::new(10, 42, 0, 5);
+        let server_ip = Ipv4Addr::new(10, 42, 0, 1);
+
+        // Build a 40-byte IPv4 + TCP SYN packet: 192.168.0.195:45678 -> 10.42.0.1:51820
+        let mut pkt = [0u8; 40];
+        pkt[0] = 0x45; // IPv4, IHL=5 (20 bytes)
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&wifi_ip.octets());
+        pkt[16..20].copy_from_slice(&server_ip.octets());
+        recompute_ipv4_header_checksum(&mut pkt, 20);
+
+        // TCP header (20 bytes)
+        pkt[20..22].copy_from_slice(&45678u16.to_be_bytes()); // src port
+        pkt[22..24].copy_from_slice(&51820u16.to_be_bytes()); // dst port
+        pkt[32] = 0x50; // data offset = 5
+        pkt[33] = 0x02; // SYN
+        let orig_tcp_ck = compute_tcp_checksum(wifi_ip, server_ip, &pkt[20..40]);
+        pkt[36..38].copy_from_slice(&orig_tcp_ck.to_be_bytes());
+
+        // SNAT: 192.168.0.195 -> 10.42.0.5
+        rewrite_ipv4_addr(&mut pkt, 12, wifi_ip, vpn_ip);
+        assert_eq!(&pkt[12..16], &vpn_ip.octets());
+        let expected_snat_ck = compute_tcp_checksum(vpn_ip, server_ip, &pkt[20..40]);
+        let actual_snat_ck = u16::from_be_bytes([pkt[36], pkt[37]]);
+        assert_eq!(actual_snat_ck, expected_snat_ck, "TCP checksum mismatch after SNAT");
+
+        // Reverse: 10.42.0.5 -> 192.168.0.195
+        rewrite_ipv4_addr(&mut pkt, 12, vpn_ip, wifi_ip);
+        assert_eq!(&pkt[12..16], &wifi_ip.octets());
+        let actual_restored_ck = u16::from_be_bytes([pkt[36], pkt[37]]);
+        assert_eq!(actual_restored_ck, orig_tcp_ck, "TCP checksum mismatch after reverse rewrite");
     }
 }

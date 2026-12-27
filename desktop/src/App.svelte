@@ -29,6 +29,7 @@
   let isDaemonConnected = $state(true);
   let isMobile = $state(false);
   let connectionError = $state<string | null>(null);
+  let lastCrashLog = $state<string | null>(null);
   let isPingingAll = $state(false);
   let pingStates = $state<Record<string, PeerPingState>>({});
   let activeModalPeer = $state<PeerDetail | null>(null);
@@ -212,10 +213,14 @@
     }
   }
 
-  async function handleImportInvite(inviteToml: string) {
-    const res = await invokeCommand<{ interface: string }>("install_invite", {
-      inviteToml,
-    });
+  async function handleImportInvite(inviteToml: string, isExistingConfig = false) {
+    const res = isExistingConfig
+      ? await invokeCommand<{ interface: string }>("import_config", {
+          configToml: inviteToml,
+        })
+      : await invokeCommand<{ interface: string }>("install_invite", {
+          inviteToml,
+        });
     await loadNetworks();
     selectedInterface = res.interface;
     await refreshCurrentNetwork();
@@ -258,6 +263,13 @@
   onMount(() => {
     isMobilePlatform().then((m) => {
       isMobile = m;
+      if (m) {
+        invokeCommand<string | null>("get_last_crash")
+          .then((log) => {
+            if (log) lastCrashLog = log;
+          })
+          .catch(() => {});
+      }
     });
     loadNetworks();
     let unlistenTray: (() => void) | undefined;
@@ -293,6 +305,32 @@
     onHideToTray={isMobile ? undefined : hideWindowToTray}
   />
 
+  {#if lastCrashLog}
+    <div class="bg-red-950/90 border-b border-red-700/60 px-3 py-2 flex flex-col gap-1.5 text-xs text-red-200 shrink-0 max-h-40 overflow-y-auto">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-semibold text-[11px] text-red-300">Previous Crash Log</span>
+        <div class="flex items-center gap-1.5">
+          <button
+            onclick={() => handleCopy(lastCrashLog || "")}
+            class="px-2 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-red-200 text-[10px] font-medium"
+          >
+            Copy
+          </button>
+          <button
+            onclick={() => {
+              lastCrashLog = null;
+              invokeCommand("clear_last_crash").catch(() => {});
+            }}
+            class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+      <pre class="text-[10px] font-mono whitespace-pre-wrap break-all text-red-100/90 select-text">{lastCrashLog}</pre>
+    </div>
+  {/if}
+
   {#if connectionError}
     <div class="bg-red-500/15 border-b border-red-500/30 px-3 py-1.5 flex items-center justify-between text-xs text-red-200 shrink-0">
       <span class="truncate text-[11px]">{connectionError}</span>
@@ -320,37 +358,60 @@
     </div>
   {/if}
 
-  <ConnectionCard
-    {status}
-    {selectedInterface}
-    {isToggling}
-    {copiedIp}
-    {rxSpeed}
-    {txSpeed}
-    onToggle={handleToggleConnection}
-    onCopy={handleCopy}
-  />
-
-  <section class="flex-1 flex flex-col min-h-0 bg-slate-900">
-    <PeerFilter
-      bind:searchQuery
-      bind:filterType
-      isPingingAll={isPingingAll}
-      onPingAll={handlePingAll}
-    />
-
-    <PeerList
-      peers={filteredPeers}
-      {searchQuery}
-      isUp={status?.is_up ?? false}
+  {#if networks.length === 0 && isDaemonConnected}
+    <div class="flex-1 flex flex-col items-center justify-center p-6 text-center gap-4">
+      <div class="p-3 rounded-xl bg-blue-600/15 border border-blue-500/30 text-blue-400">
+        <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 4v16m8-8H4" />
+        </svg>
+      </div>
+      <div class="space-y-1 max-w-xs">
+        <h2 class="text-sm font-semibold text-white">No Networks Configured</h2>
+        <p class="text-xs text-slate-400">
+          Import an innernet invitation (<code class="text-slate-300">.toml</code>) or an existing peer config (<code class="text-slate-300">.conf</code>) to get started.
+        </p>
+      </div>
+      <button
+        type="button"
+        onclick={() => (showImportModal = true)}
+        class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white shadow transition"
+      >
+        Import Network File
+      </button>
+    </div>
+  {:else}
+    <ConnectionCard
+      {status}
+      {selectedInterface}
+      {isToggling}
       {copiedIp}
-      currentAddress={status?.address}
-      {pingStates}
+      {rxSpeed}
+      {txSpeed}
+      onToggle={handleToggleConnection}
       onCopy={handleCopy}
-      onSelectPeer={(p) => (activeModalPeer = p)}
-      onPing={handlePingPeer}
     />
-  </section>
+
+    <section class="flex-1 flex flex-col min-h-0 bg-slate-900">
+      <PeerFilter
+        bind:searchQuery
+        bind:filterType
+        isPingingAll={isPingingAll}
+        onPingAll={handlePingAll}
+      />
+
+      <PeerList
+        peers={filteredPeers}
+        {searchQuery}
+        isUp={status?.is_up ?? false}
+        {copiedIp}
+        currentAddress={status?.address}
+        {pingStates}
+        onCopy={handleCopy}
+        onSelectPeer={(p) => (activeModalPeer = p)}
+        onPing={handlePingPeer}
+      />
+    </section>
+  {/if}
 
   <ImportModal
     isOpen={showImportModal}

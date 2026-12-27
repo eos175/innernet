@@ -121,8 +121,14 @@ pub fn up(
     if let Some(listen_port) = listen_port {
         device = device.set_listen_port(listen_port);
     }
+    let parsed_private_key = wireguard_control::Key::from_base64(private_key).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "failed to parse base64 private key",
+        )
+    })?;
     device
-        .set_private_key(wireguard_control::Key::from_base64(private_key).unwrap())
+        .set_private_key(parsed_private_key)
         .apply(interface, network.backend)?;
     set_addr(interface, address)?;
     set_up(interface, network.mtu.unwrap_or(1280))?;

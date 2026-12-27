@@ -172,8 +172,88 @@ async fn install_invite(app: AppHandle, invite_toml: String) -> Result<serde_jso
 }
 
 #[tauri::command]
+async fn import_config(app: AppHandle, config_toml: String) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, config_toml);
+        Err("Direct .conf import is only supported on Android; use an invitation .toml on desktop.".to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        let iface = svc
+            .import_config(&config_toml)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "interface": iface }))
+    }
+}
+
+#[tauri::command]
 async fn read_invite_file(path: String) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("Failed to read file {}: {}", path, e))
+}
+
+#[tauri::command]
+async fn get_last_crash(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let base_dir = app
+            .path()
+            .app_data_dir()
+            .or_else(|_| app.path().app_local_data_dir())
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from("/data/user/0/no.tonari.innernet.desktop/files")
+            })
+            .join("innernet");
+        let path = base_dir.join("last_crash.txt");
+        if path.exists() {
+            Ok(fs::read_to_string(&path).ok())
+        } else {
+            Ok(None)
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn clear_last_crash(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let base_dir = app
+            .path()
+            .app_data_dir()
+            .or_else(|_| app.path().app_local_data_dir())
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from("/data/user/0/no.tonari.innernet.desktop/files")
+            })
+            .join("innernet");
+        let _ = fs::remove_file(base_dir.join("last_crash.txt"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_mobile_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(android_vpn::pick_file_content)
+            .await
+            .map_err(|e| format!("File picker task error: {}", e))?
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -436,8 +516,18 @@ pub fn run() {
         let base_dir = app
             .path()
             .app_data_dir()
-            .expect("failed to resolve Android app_data_dir")
+            .or_else(|_| app.path().app_local_data_dir())
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from("/data/user/0/no.tonari.innernet.desktop/files")
+            })
             .join("innernet");
+        let crash_dir = base_dir.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = format!("Rust panic: {}", info);
+            log::error!("{}", msg);
+            let _ = std::fs::create_dir_all(&crash_dir);
+            let _ = std::fs::write(crash_dir.join("last_crash.txt"), msg);
+        }));
         let service = Arc::new(AndroidInnernetService::new(base_dir));
         service.clone().spawn_refresher(Duration::from_secs(60));
         app.manage(service);
@@ -447,13 +537,17 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             is_mobile,
+            get_last_crash,
+            clear_last_crash,
             get_networks,
             get_status,
             toggle_connect,
             get_peers,
             fetch_sync,
             install_invite,
+            import_config,
             read_invite_file,
+            pick_mobile_file,
             hide_window,
             minimize_window,
             drag_window,

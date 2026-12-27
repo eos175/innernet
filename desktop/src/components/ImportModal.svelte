@@ -5,12 +5,13 @@
   interface Props {
     isOpen: boolean;
     onClose: () => void;
-    onImport: (inviteToml: string) => Promise<void>;
+    onImport: (inviteToml: string, isExistingConfig: boolean) => Promise<void>;
   }
 
   let { isOpen, onClose, onImport }: Props = $props();
 
   let inviteTomlInput = $state("");
+  let importMode = $state<"invite" | "config">("invite");
   let importError = $state<string | null>(null);
   let isImporting = $state(false);
   let fileInputRef = $state<HTMLInputElement | null>(null);
@@ -20,11 +21,11 @@
     isImporting = true;
     importError = null;
     try {
-      await onImport(inviteTomlInput);
+      await onImport(inviteTomlInput, importMode === "config");
       inviteTomlInput = "";
       onClose();
     } catch (e: any) {
-      importError = e?.toString() || "Failed to import invitation.";
+      importError = e?.toString() || "Failed to import network file.";
     } finally {
       isImporting = false;
     }
@@ -32,10 +33,18 @@
 
   async function handlePickFile() {
     importError = null;
-    const content = await pickInviteFile();
-    if (content) {
-      inviteTomlInput = content;
-    } else if (fileInputRef) {
+    try {
+      const content = await pickInviteFile();
+      if (content) {
+        inviteTomlInput = content;
+        return;
+      }
+    } catch (e: any) {
+      importError = e?.toString() || "Failed to open file picker.";
+      return;
+    }
+    // Only fall back to HTML file input in non-Tauri browser preview
+    if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window) && fileInputRef) {
       fileInputRef.click();
     }
   }
@@ -75,9 +84,30 @@
         </button>
       </div>
 
+      <div class="grid grid-cols-2 gap-1 bg-slate-950 p-1 rounded border border-slate-800">
+        <button
+          type="button"
+          onclick={() => (importMode = "invite")}
+          class="px-2 py-1 rounded text-[11px] font-medium transition {importMode === 'invite'
+            ? 'bg-blue-600 text-white'
+            : 'text-slate-400 hover:text-slate-200'}"
+        >
+          Invitation (.toml)
+        </button>
+        <button
+          type="button"
+          onclick={() => (importMode = "config")}
+          class="px-2 py-1 rounded text-[11px] font-medium transition {importMode === 'config'
+            ? 'bg-blue-600 text-white'
+            : 'text-slate-400 hover:text-slate-200'}"
+        >
+          Existing Config (.conf)
+        </button>
+      </div>
+
       <div class="flex items-center justify-between">
         <p class="text-xs text-slate-400">
-          Select or paste your <code class="text-slate-300 bg-slate-800 px-1 py-0.5 rounded">.toml</code> invitation:
+          Select or paste your <code class="text-slate-300 bg-slate-800 px-1 py-0.5 rounded">{importMode === "invite" ? ".toml" : ".conf"}</code> file:
         </p>
 
         <button
@@ -90,7 +120,7 @@
 
         <input
           type="file"
-          accept=".toml"
+          accept=".toml,.conf,.txt,text/plain,*/*"
           bind:this={fileInputRef}
           onchange={handleHtmlFileInput}
           class="hidden"
@@ -122,7 +152,11 @@
           disabled={isImporting || !inviteTomlInput.trim()}
           class="px-3 py-1.5 rounded text-xs bg-blue-600 hover:bg-blue-500 text-white font-medium transition disabled:opacity-50"
         >
-          {isImporting ? "Importing..." : "Redeem & Install"}
+          {isImporting
+            ? "Importing..."
+            : importMode === "invite"
+              ? "Redeem & Install"
+              : "Save Config"}
         </button>
       </div>
     </div>
