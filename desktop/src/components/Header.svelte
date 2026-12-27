@@ -30,6 +30,7 @@
   }
 
   function handleMouseDown(e: MouseEvent) {
+    if (!onHideToTray) return;
     if (e.button === 0) {
       const target = e.target as HTMLElement;
       if (target.closest("button, select, input, a, option")) {
@@ -44,7 +45,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <header
   onmousedown={handleMouseDown}
-  class="p-3 bg-slate-950/80 backdrop-blur border-b border-slate-800/80 flex items-center justify-between shrink-0 select-none cursor-grab active:cursor-grabbing"
+  class="p-3 bg-slate-950/80 backdrop-blur border-b border-slate-800/80 flex items-center justify-between shrink-0 select-none {onHideToTray ? 'cursor-grab active:cursor-grabbing' : ''}"
 >
   <div class="flex items-center gap-2 pointer-events-none">
     <div class="p-1.5 rounded-md bg-blue-600/20 text-blue-400 border border-blue-500/30">
@@ -94,9 +95,9 @@
       <RefreshCw class="w-3.5 h-3.5 {isRefreshing ? 'animate-spin text-blue-400' : ''}" />
     </button>
 
-    <div class="h-3.5 w-px bg-slate-800 mx-0.5"></div>
-
     {#if onHideToTray}
+      <div class="h-3.5 w-px bg-slate-800 mx-0.5"></div>
+
       <button
         type="button"
         onclick={onHideToTray}

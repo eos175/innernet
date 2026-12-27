@@ -1,139 +1,270 @@
+#[cfg(not(target_os = "android"))]
 mod ipc_client;
 
+#[cfg(target_os = "android")]
+mod android_service;
+#[cfg(target_os = "android")]
+pub mod android_vpn;
+
+#[cfg(not(target_os = "android"))]
 use ipc_client::send_daemon_request;
+
+#[cfg(target_os = "android")]
+use android_service::AndroidInnernetService;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::time::Duration;
+
 use serde_json::json;
 use std::fs;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_notification::NotificationExt;
+
+#[cfg(not(target_os = "android"))]
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    Emitter, WindowEvent,
 };
+#[cfg(not(target_os = "android"))]
 use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_notification::NotificationExt;
 
 #[tauri::command]
-async fn get_networks() -> Result<serde_json::Value, String> {
-    send_daemon_request(json!({
-        "action": "list_networks"
-    }))
-    .await
+fn is_mobile() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
 }
 
 #[tauri::command]
-async fn get_status(interface: String) -> Result<serde_json::Value, String> {
-    send_daemon_request(json!({
-        "action": "get_status",
-        "payload": {
-            "interface": interface
-        }
-    }))
-    .await
+async fn get_networks(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        send_daemon_request(json!({
+            "action": "list_networks"
+        }))
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        let list = svc.list_networks().map_err(|e| e.to_string())?;
+        serde_json::to_value(list).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
-async fn toggle_connect(interface: String, enable: bool) -> Result<serde_json::Value, String> {
-    let action = if enable { "up" } else { "down" };
-    send_daemon_request(json!({
-        "action": action,
-        "payload": {
-            "interface": interface
-        }
-    }))
-    .await
+async fn get_status(app: AppHandle, interface: String) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        send_daemon_request(json!({
+            "action": "get_status",
+            "payload": {
+                "interface": interface
+            }
+        }))
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        let status = svc.get_status(&interface).map_err(|e| e.to_string())?;
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
-async fn get_peers(interface: String) -> Result<serde_json::Value, String> {
-    send_daemon_request(json!({
-        "action": "get_peers",
-        "payload": {
-            "interface": interface
+async fn toggle_connect(
+    app: AppHandle,
+    interface: String,
+    enable: bool,
+) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let action = if enable { "up" } else { "down" };
+        send_daemon_request(json!({
+            "action": action,
+            "payload": {
+                "interface": interface
+            }
+        }))
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        if enable {
+            svc.up(&interface).await.map_err(|e| e.to_string())?;
+        } else {
+            svc.down(&interface).await.map_err(|e| e.to_string())?;
         }
-    }))
-    .await
+        Ok(json!({ "success": true }))
+    }
 }
 
 #[tauri::command]
-async fn fetch_sync(interface: String) -> Result<serde_json::Value, String> {
-    send_daemon_request(json!({
-        "action": "fetch",
-        "payload": {
-            "interface": interface
-        }
-    }))
-    .await
+async fn get_peers(app: AppHandle, interface: String) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        send_daemon_request(json!({
+            "action": "get_peers",
+            "payload": {
+                "interface": interface
+            }
+        }))
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        let peers = svc.get_peers(&interface).map_err(|e| e.to_string())?;
+        serde_json::to_value(peers).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
-async fn install_invite(invite_toml: String) -> Result<serde_json::Value, String> {
-    send_daemon_request(json!({
-        "action": "install_invite",
-        "payload": {
-            "invite_toml": invite_toml,
-            "listen_port": serde_json::Value::Null
-        }
-    }))
-    .await
+async fn fetch_sync(app: AppHandle, interface: String) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        send_daemon_request(json!({
+            "action": "fetch",
+            "payload": {
+                "interface": interface
+            }
+        }))
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        svc.fetch_sync(&interface).await.map_err(|e| e.to_string())?;
+        Ok(json!({ "success": true }))
+    }
+}
+
+#[tauri::command]
+async fn install_invite(app: AppHandle, invite_toml: String) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        send_daemon_request(json!({
+            "action": "install_invite",
+            "payload": {
+                "invite_toml": invite_toml,
+                "listen_port": serde_json::Value::Null
+            }
+        }))
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        let iface = svc
+            .install_invite(&invite_toml)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "interface": iface }))
+    }
 }
 
 #[tauri::command]
 async fn read_invite_file(path: String) -> Result<String, String> {
-    fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read file {}: {}", path, e))
+    fs::read_to_string(&path).map_err(|e| format!("Failed to read file {}: {}", path, e))
 }
 
 #[tauri::command]
 async fn hide_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|e| e.to_string())?;
     }
+    #[cfg(target_os = "android")]
+    let _ = app;
     Ok(())
 }
 
 #[tauri::command]
 async fn minimize_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
     if let Some(window) = app.get_webview_window("main") {
         window.minimize().map_err(|e| e.to_string())?;
     }
+    #[cfg(target_os = "android")]
+    let _ = app;
     Ok(())
 }
 
 #[tauri::command]
 async fn drag_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
     if let Some(window) = app.get_webview_window("main") {
         window.start_dragging().map_err(|e| e.to_string())?;
     }
+    #[cfg(target_os = "android")]
+    let _ = app;
     Ok(())
 }
 
 #[tauri::command]
-async fn ping_peer(ip: String) -> Result<f64, String> {
-    let res = send_daemon_request(json!({
-        "action": "ping",
-        "payload": {
-            "ip": ip
-        }
-    }))
-    .await?;
+async fn ping_peer(app: AppHandle, ip: String) -> Result<f64, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let res = send_daemon_request(json!({
+            "action": "ping",
+            "payload": {
+                "ip": ip
+            }
+        }))
+        .await?;
 
-    res.as_f64()
-        .ok_or_else(|| "Invalid latency response from daemon".to_string())
+        res.as_f64()
+            .ok_or_else(|| "Invalid latency response from daemon".to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let svc = app.state::<Arc<AndroidInnernetService>>();
+        let parsed: std::net::IpAddr = ip
+            .parse()
+            .map_err(|e| format!("Invalid IP address '{}': {}", ip, e))?;
+        svc.ping(parsed).await.map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
 async fn is_autostart_enabled(app: AppHandle) -> Result<bool, String> {
-    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    #[cfg(not(target_os = "android"))]
+    {
+        app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        Ok(false)
+    }
 }
 
 #[tauri::command]
 async fn toggle_autostart(app: AppHandle, enable: bool) -> Result<bool, String> {
-    let autolaunch = app.autolaunch();
-    if enable {
-        autolaunch.enable().map_err(|e| e.to_string())?;
-    } else {
-        autolaunch.disable().map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let autolaunch = app.autolaunch();
+        if enable {
+            autolaunch.enable().map_err(|e| e.to_string())?;
+        } else {
+            autolaunch.disable().map_err(|e| e.to_string())?;
+        }
+        autolaunch.is_enabled().map_err(|e| e.to_string())
     }
-    autolaunch.is_enabled().map_err(|e| e.to_string())
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, enable);
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -143,6 +274,7 @@ async fn update_tray_status(
     interface: Option<String>,
     ip: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
     if let Some(tray) = app.tray_by_id("main-tray") {
         let (icon, tooltip) = if is_connected {
             let iface_str = interface.unwrap_or_else(|| "Connected".to_string());
@@ -161,6 +293,8 @@ async fn update_tray_status(
         tray.set_icon(Some(icon)).map_err(|e| e.to_string())?;
         tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())?;
     }
+    #[cfg(target_os = "android")]
+    let _ = (app, is_connected, interface, ip);
     Ok(())
 }
 
@@ -180,33 +314,49 @@ async fn send_desktop_notification(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "android")]
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("innernet"),
+    );
+
+    #[cfg(not(target_os = "android"))]
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_notification::init());
+
+    #[cfg(not(target_os = "android"))]
+    let builder = builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
         .setup(|app| {
-            // If launched with --minimized (from autostart), start hidden in tray
             if std::env::args().any(|arg| arg == "--minimized") {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
             }
-            let connect_item = MenuItem::with_id(app, "toggle_connect", "Toggle Connection", true, None::<&str>)?;
-            let toggle_item = MenuItem::with_id(app, "toggle", "Show/Hide innernet", true, None::<&str>)?;
+            let connect_item =
+                MenuItem::with_id(app, "toggle_connect", "Toggle Connection", true, None::<&str>)?;
+            let toggle_item =
+                MenuItem::with_id(app, "toggle", "Show/Hide innernet", true, None::<&str>)?;
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
             let autostart_title = if autostart_enabled {
                 "Start on Boot: Enabled"
             } else {
                 "Start on Boot: Disabled"
             };
-            let autostart_item = MenuItem::with_id(app, "toggle_autostart", autostart_title, true, None::<&str>)?;
+            let autostart_item =
+                MenuItem::with_id(app, "toggle_autostart", autostart_title, true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit innernet", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&connect_item, &toggle_item, &autostart_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&connect_item, &toggle_item, &autostart_item, &quit_item],
+            )?;
             let icon = tauri::include_image!("icons/32x32.png");
 
             let tray = TrayIconBuilder::with_id("main-tray")
@@ -276,12 +426,27 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Minimize to taskbar/dock so user can easily restore window in GNOME/KDE
                 api.prevent_close();
                 let _ = window.minimize();
             }
-        })
+        });
+
+    #[cfg(target_os = "android")]
+    let builder = builder.setup(|app| {
+        let base_dir = app
+            .path()
+            .app_data_dir()
+            .expect("failed to resolve Android app_data_dir")
+            .join("innernet");
+        let service = Arc::new(AndroidInnernetService::new(base_dir));
+        service.clone().spawn_refresher(Duration::from_secs(60));
+        app.manage(service);
+        Ok(())
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
+            is_mobile,
             get_networks,
             get_status,
             toggle_connect,
@@ -299,5 +464,5 @@ pub fn run() {
             send_desktop_notification
         ])
         .run(tauri::generate_context!())
-        .expect("error while running innernet desktop application");
+        .expect("error while running innernet application");
 }

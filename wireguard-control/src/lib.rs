@@ -17,6 +17,8 @@ pub enum Backend {
     #[cfg(target_os = "openbsd")]
     OpenBSD,
     Userspace,
+    #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+    Embedded,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -30,7 +32,11 @@ impl Default for Backend {
         {
             Self::OpenBSD
         }
-        #[cfg(not(any(target_os = "linux", target_os = "openbsd")))]
+        #[cfg(target_os = "android")]
+        {
+            Self::Embedded
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "openbsd", target_os = "android")))]
         {
             Self::Userspace
         }
@@ -45,6 +51,8 @@ impl Display for Backend {
             #[cfg(target_os = "openbsd")]
             Self::OpenBSD => write!(f, "kernel"),
             Self::Userspace => write!(f, "userspace"),
+            #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+            Self::Embedded => write!(f, "embedded"),
         }
     }
 }
@@ -59,6 +67,8 @@ impl FromStr for Backend {
             #[cfg(target_os = "openbsd")]
             "kernel" => Ok(Self::OpenBSD),
             "userspace" => Ok(Self::Userspace),
+            #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+            "embedded" => Ok(Self::Embedded),
             _ => Err(format!("valid values: {}.", Self::variants().join(", "))),
         }
     }
@@ -66,11 +76,23 @@ impl FromStr for Backend {
 
 impl Backend {
     pub fn variants() -> &'static [&'static str] {
-        #[cfg(any(target_os = "linux", target_os = "openbsd"))]
+        #[cfg(all(any(target_os = "linux", target_os = "openbsd"), feature = "embedded-boringtun"))]
+        {
+            &["kernel", "userspace", "embedded"]
+        }
+        #[cfg(all(any(target_os = "linux", target_os = "openbsd"), not(feature = "embedded-boringtun")))]
         {
             &["kernel", "userspace"]
         }
-        #[cfg(not(any(target_os = "linux", target_os = "openbsd")))]
+        #[cfg(target_os = "android")]
+        {
+            &["embedded", "userspace"]
+        }
+        #[cfg(all(not(any(target_os = "linux", target_os = "openbsd", target_os = "android")), feature = "embedded-boringtun"))]
+        {
+            &["userspace", "embedded"]
+        }
+        #[cfg(all(not(any(target_os = "linux", target_os = "openbsd", target_os = "android")), not(feature = "embedded-boringtun")))]
         {
             &["userspace"]
         }

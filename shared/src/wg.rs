@@ -84,6 +84,16 @@ pub use super::netlink::set_addr;
 #[cfg(target_os = "linux")]
 pub use super::netlink::set_up;
 
+#[cfg(target_os = "android")]
+pub fn set_addr(interface: &InterfaceName, addr: IpNet) -> Result<(), io::Error> {
+    wireguard_control::backends::embedded::set_addr(interface, &addr.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub fn set_up(interface: &InterfaceName, mtu: u32) -> Result<(), io::Error> {
+    wireguard_control::backends::embedded::set_up(interface, mtu)
+}
+
 pub fn up(
     interface: &InterfaceName,
     private_key: &str,
@@ -181,6 +191,11 @@ pub fn add_route(interface: &InterfaceName, cidr: IpNet) -> Result<bool, io::Err
 
 #[cfg(target_os = "linux")]
 pub use super::netlink::add_route;
+
+#[cfg(target_os = "android")]
+pub fn add_route(interface: &InterfaceName, cidr: IpNet) -> Result<bool, io::Error> {
+    wireguard_control::backends::embedded::add_route(interface, &cidr.to_string())
+}
 
 pub trait DeviceExt {
     /// Diff the output of a wgctrl device with a list of server-reported peers.

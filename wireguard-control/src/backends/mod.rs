@@ -5,3 +5,6 @@ pub mod kernel;
 pub mod openbsd;
 
 pub mod userspace;
+
+#[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+pub mod embedded;

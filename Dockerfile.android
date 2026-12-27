@@ -1,0 +1,60 @@
+# Reproducible Android APK builder for innernet (Tauri 2 + BoringTun + VpnService).
+#
+# Usage:
+#   docker build -f Dockerfile.android -t innernet-android-builder .
+#   docker run --rm -v "$(pwd)/dist-android:/out" innernet-android-builder
+#
+# The signed debug APK (ready for sideloading on ARM64 Android devices) will be
+# copied to ./dist-android/innernet-android-debug.apk.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV ANDROID_HOME=/opt/android-sdk
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV NDK_HOME=/opt/android-sdk/ndk/27.2.12479018
+ENV ANDROID_NDK_HOME=/opt/android-sdk/ndk/27.2.12479018
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ENV PATH="/root/.cargo/bin:${JAVA_HOME}/bin:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    unzip \
+    python3 \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    openjdk-17-jdk-headless \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js 22 and pnpm
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g pnpm \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust + Android targets (ARM64 + x86_64 emulator)
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain stable \
+    && rustup target add aarch64-linux-android x86_64-linux-android
+
+# Install Android SDK command-line tools, platform 35, build-tools 35.0.0, and NDK 27
+RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
+    && curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip \
+    && unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools" \
+    && mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" \
+    && rm /tmp/cmdline-tools.zip \
+    && yes | sdkmanager --licenses > /dev/null \
+    && sdkmanager \
+       "platform-tools" \
+       "platforms;android-35" \
+       "build-tools;35.0.0" \
+       "ndk;27.2.12479018"
+
+WORKDIR /workspace
+COPY . .
+
+RUN chmod +x /workspace/desktop/scripts/apply-android-overlay.sh /workspace/desktop/scripts/build-android-apk.sh
+
+CMD ["/workspace/desktop/scripts/build-android-apk.sh"]

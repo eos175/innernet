@@ -4,7 +4,7 @@
   import {
     invokeCommand,
     hideWindowToTray,
-    minimizeWindow,
+    isMobilePlatform,
     listenTrayToggleConnect,
     pingPeer,
     updateTrayStatus,
@@ -27,6 +27,8 @@
   let isToggling = $state(false);
   let isRefreshing = $state(false);
   let isDaemonConnected = $state(true);
+  let isMobile = $state(false);
+  let connectionError = $state<string | null>(null);
   let isPingingAll = $state(false);
   let pingStates = $state<Record<string, PeerPingState>>({});
   let activeModalPeer = $state<PeerDetail | null>(null);
@@ -182,6 +184,7 @@
   async function handleToggleConnection() {
     if (!status || isToggling) return;
     isToggling = true;
+    connectionError = null;
     const targetState = !status.is_up;
     try {
       await invokeCommand("toggle_connect", {
@@ -189,8 +192,9 @@
         enable: targetState,
       });
       await refreshCurrentNetwork();
-    } catch (e) {
+    } catch (e: any) {
       console.error("Failed to toggle connection:", e);
+      connectionError = e?.toString() || "Failed to toggle VPN connection";
     } finally {
       isToggling = false;
     }
@@ -252,6 +256,9 @@
   }
 
   onMount(() => {
+    isMobilePlatform().then((m) => {
+      isMobile = m;
+    });
     loadNetworks();
     let unlistenTray: (() => void) | undefined;
     listenTrayToggleConnect(() => {
@@ -275,7 +282,7 @@
   });
 </script>
 
-<main class="w-full h-screen flex flex-col bg-slate-900 text-slate-100 select-none overflow-hidden font-sans border border-slate-800/80">
+<main class="w-full h-screen flex flex-col bg-slate-900 text-slate-100 select-none overflow-hidden font-sans {isMobile ? 'pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]' : 'border border-slate-800/80'}">
   <Header
     {networks}
     bind:selectedInterface
@@ -283,8 +290,20 @@
     onSelect={handleSelectInterface}
     onOpenImport={() => (showImportModal = true)}
     onRefresh={handleManualRefresh}
-    onHideToTray={hideWindowToTray}
+    onHideToTray={isMobile ? undefined : hideWindowToTray}
   />
+
+  {#if connectionError}
+    <div class="bg-red-500/15 border-b border-red-500/30 px-3 py-1.5 flex items-center justify-between text-xs text-red-200 shrink-0">
+      <span class="truncate text-[11px]">{connectionError}</span>
+      <button
+        onclick={() => (connectionError = null)}
+        class="px-2 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-red-200 text-[11px] font-medium transition shrink-0 ml-2"
+      >
+        Dismiss
+      </button>
+    </div>
+  {/if}
 
   {#if !isDaemonConnected}
     <div class="bg-amber-500/15 border-b border-amber-500/30 px-3 py-1.5 flex items-center justify-between text-xs text-amber-200 shrink-0">

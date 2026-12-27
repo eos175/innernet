@@ -30,13 +30,10 @@ pub const DEFAULT_HOSTS_PATH: &str = "/etc/hosts";
 
 pub fn ensure_dirs_exist(dirs: &[&Path]) -> Result<(), WrappedIoError> {
     for dir in dirs {
-        match fs::create_dir(dir).with_path(dir) {
+        match fs::create_dir_all(dir).with_path(dir) {
             Ok(()) => {
-                log::debug!("created dir {}", dir.to_string_lossy());
-                std::fs::set_permissions(dir, Permissions::from_mode(0o700)).with_path(dir)?;
-            },
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                // Directory already exists, good.
+                log::debug!("ensured dir {}", dir.to_string_lossy());
+                let _ = std::fs::set_permissions(dir, Permissions::from_mode(0o700));
             },
             Err(e) => {
                 return Err(e);
@@ -112,6 +109,13 @@ pub fn _get_local_addrs() -> Result<impl Iterator<Item = std::net::IpAddr>, io::
 #[cfg(target_os = "linux")]
 pub use netlink::get_local_addrs as _get_local_addrs;
 
+#[cfg(target_os = "android")]
+pub fn _get_local_addrs() -> Result<impl Iterator<Item = std::net::IpAddr>, io::Error> {
+    // Android 11+ restricts direct Netlink RTM_GETADDR; return an empty candidate list
+    // gracefully so NAT traversal candidate reporting never fails on unrooted Android.
+    Ok(std::iter::empty::<std::net::IpAddr>())
+}
+
 pub fn get_local_addrs() -> Result<impl Iterator<Item = std::net::IpAddr>, io::Error> {
     // TODO(jake): this is temporary pending the stabilization of rust-lang/rust#27709
     fn is_unicast_global(ip: &Ipv6Addr) -> bool {
@@ -153,6 +157,14 @@ pub fn update_hosts_file(
     opts: &HostsOpts,
     peers: impl IntoIterator<Item = impl AsRef<Peer>>,
 ) -> Result<(), WrappedIoError> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (interface, opts, peers);
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
     if opts.no_write_hosts {
         return Ok(());
     }
@@ -186,4 +198,5 @@ pub fn update_hosts_file(
     };
 
     Ok(())
+    }
 }

@@ -133,7 +133,7 @@ pub struct Device {
 type RawInterfaceName = [c_char; libc::IFNAMSIZ];
 
 /// The name of a Wireguard interface device.
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Hash)]
 pub struct InterfaceName(RawInterfaceName);
 
 impl FromStr for InterfaceName {
@@ -245,6 +245,8 @@ impl Device {
             #[cfg(target_os = "openbsd")]
             Backend::OpenBSD => backends::openbsd::enumerate(),
             Backend::Userspace => backends::userspace::enumerate(),
+            #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+            Backend::Embedded => backends::embedded::enumerate(),
         }
     }
 
@@ -255,6 +257,8 @@ impl Device {
             #[cfg(target_os = "openbsd")]
             Backend::OpenBSD => backends::openbsd::get_by_name(name),
             Backend::Userspace => backends::userspace::get_by_name(name),
+            #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+            Backend::Embedded => backends::embedded::get_by_name(name),
         }
     }
 
@@ -265,6 +269,8 @@ impl Device {
             #[cfg(target_os = "openbsd")]
             Backend::OpenBSD => backends::openbsd::delete_interface(&self.name),
             Backend::Userspace => backends::userspace::delete_interface(&self.name),
+            #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+            Backend::Embedded => backends::embedded::delete_interface(&self.name),
         }
     }
 }
@@ -451,6 +457,8 @@ impl DeviceUpdate {
             #[cfg(target_os = "openbsd")]
             Backend::OpenBSD => backends::openbsd::apply(&self, iface),
             Backend::Userspace => backends::userspace::apply(&self, iface),
+            #[cfg(any(target_os = "android", feature = "embedded-boringtun"))]
+            Backend::Embedded => backends::embedded::apply(&self, iface),
         }
     }
 }

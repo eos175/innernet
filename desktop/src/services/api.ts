@@ -2,6 +2,26 @@ import type { NetworkSummary, InterfaceStatus, PeerDetail } from "../types";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+let cachedIsMobile: boolean | null = null;
+
+/**
+ * Returns true when running on Android/iOS mobile.
+ */
+export async function isMobilePlatform(): Promise<boolean> {
+  if (cachedIsMobile !== null) return cachedIsMobile;
+  if (isTauri) {
+    try {
+      cachedIsMobile = await invokeCommand<boolean>("is_mobile");
+      return cachedIsMobile;
+    } catch {
+      // Fallback to UA sniffing if command is unavailable
+    }
+  }
+  cachedIsMobile =
+    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  return cachedIsMobile;
+}
+
 /**
  * Invoke a command on the Tauri backend with mock fallback for browser preview.
  */
@@ -108,7 +128,7 @@ export async function invokeCommand<T>(
  * Hide the desktop window to system tray.
  */
 export async function hideWindowToTray(): Promise<void> {
-  if (isTauri) {
+  if (isTauri && !(await isMobilePlatform())) {
     await invokeCommand("hide_window");
   }
 }
@@ -117,7 +137,7 @@ export async function hideWindowToTray(): Promise<void> {
  * Minimize the desktop window to dock/taskbar.
  */
 export async function minimizeWindow(): Promise<void> {
-  if (isTauri) {
+  if (isTauri && !(await isMobilePlatform())) {
     await invokeCommand("minimize_window");
   }
 }
@@ -126,7 +146,7 @@ export async function minimizeWindow(): Promise<void> {
  * Start dragging the window (reliable on Linux/Wayland/X11).
  */
 export async function dragWindow(): Promise<void> {
-  if (isTauri) {
+  if (isTauri && !(await isMobilePlatform())) {
     await invokeCommand("drag_window");
   }
 }
